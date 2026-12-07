@@ -1,452 +1,308 @@
 # Footy SQL
 
-Rebuild `footy-table` on a PostgreSQL backend: the same league tables, now
-computed by a database you designed, loaded safely, and kept correct when
-results are recorded one at a time.
+Footy SQL is a Python command-line tool that loads real football results into a PostgreSQL database and computes league tables and match statistics in SQL.
 
-You already know the rules, the data and the expected answers: your pandas
-`footy-table` is the reference implementation. This week is about the
-database underneath.
+The schema is normalized and enforces its own rules (keys, types and `CHECK` constraints), so invalid data, such as negative goals or a team playing itself, cannot be stored. Loading is transactional and idempotent, and the league table is a single SQL query using CTEs and window functions.
 
+## Features
 
-## Learning Objectives
+- Normalized PostgreSQL schema (`league`, `season`, `team`, `match`) with foreign keys, unique constraints and `CHECK` constraints.
+- Loads a league season from CSV inside a single transaction. Loading the same file twice leaves the database unchanged.
+- League table computed in SQL, optionally as of a given date.
+- Home / draw / away result percentages for a league season.
+- Record a single match result from the command line.
+- Parameterized queries throughout (no string-formatted SQL).
+- Integration tests against a real PostgreSQL, run locally and in GitHub Actions.
 
-* Designing a normalized schema for a domain you know, with keys, types and
-  constraints that make bad data impossible to store (Session 4).
-* Loading CSV data into that schema from Python, inside transactions,
-  idempotently (Sessions 4 and 5).
-* Moving computation into SQL: the league table as a query, with
-  aggregation, `CASE`, CTEs and window functions (Sessions 2 and 3).
-* Parameterized queries from Python, never f-strings (Session 5).
-* Reading query plans and adding the indexes your queries actually need
-  (Session 5).
-* Testing database code with `pytest` against a real PostgreSQL, locally
-  and in GitHub Actions.
+## Requirements
 
+- Python 3.14+
+- [PostgreSQL](https://www.postgresql.org/)
+- [uv](https://docs.astral.sh/uv/)
 
-## Concepts
+## Installation
 
-Same as `footy-table` (**Match**, **Season**, **League**, **Table**, and
-its `P`/`W`/`D`/`L`/`GF`/`GA`/`GD`/`Pts` columns), plus:
-
-* **Schema** — the PostgreSQL tables, constraints and views `footy` owns,
-  created by `footy db init`.
-* **Load** — reading one `{league}-{season}.csv` file into the schema. A
-  load is all or nothing, and loading the same file twice changes nothing.
-* **Record** — adding a single match result through the CLI, the way a
-  league secretary would on match day.
-
-
-## Data Source
-
-The same football-data.co.uk CSV files as `footy-table`: copy its `data/`
-directory (the `P1` and `SP1` seasons, plus `notes.txt`). No networking:
-everything works from local files.
-
-The two hand-verified fixtures from `footy-table`'s Acceptance are in this
-directory's `fixtures/`: `league-p.csv` and `league-y.csv`.
-
-Two databases on the lab VM are yours, already created and empty:
-
-* `ff.footy-sql`, for development: what `footy` uses day to day.
-* `ff.footy-sql-test`, for the tests (see Guidance). Tests never touch the
-  development database.
-
-Their names work as they are in `psql -d ...` and in SQLAlchemy URLs;
-inside SQL they need double quotes (`"ff.footy-sql"`), because of the dot
-and the hyphen.
-
-Connect as in the sessions, with the libpq environment variables
-(`PGHOST`, `PGUSER`, `PGPASSWORD`, ...), and point `PGDATABASE` at the
-development database:
-
-```
-export PGDATABASE=ff.footy-sql
+```bash
+git clone git@github.com:FTBPF/footy-sql.git
+cd footy-sql
+uv sync
 ```
 
-With those set, `psql` needs no connection options, and neither does
-`footy` (see below).
+## Database Configuration
 
+Footy SQL connects to the database in the `FOOTY_DB_URL` environment variable, a SQLAlchemy URL:
 
-## Usage and Behaviour
-
-`footy` is still a CLI structured like `git`. It connects to the database
-in the `FOOTY_DB_URL` environment variable, a SQLAlchemy URL. When that's
-not set, it uses `postgresql+psycopg://`: an otherwise empty URL, which
-libpq fills in from the `PG*` variables, as it does for `psql`. Day to
-day, `PGDATABASE=ff.footy-sql` is all you need; `FOOTY_DB_URL` is for
-pointing `footy` somewhere else (the tests do). If the database can't be
-reached, fail with a clear message, not a traceback.
-
-
-### Schema
-
-```
-footy db init [--drop]
+```bash
+export FOOTY_DB_URL="postgresql+psycopg://user:password@localhost:5432/footy"
 ```
 
-* Creates the schema: tables, constraints, indexes and views. Running it
-  on a database that already has the schema does nothing (and says so).
-* `--drop` drops everything `footy` owns first, after asking for
-  confirmation (`click.confirm`).
-* Design it yourself (see **Designing the Schema**, below). It must, at
-  least, make these impossible:
-  * Two teams with the same name.
-  * A match between a team and itself.
-  * Negative goals, or half-time goals greater than full-time goals.
-  * Two matches with the same home team on the same day in the same
-    season.
-  * A match whose teams, league or season don't exist.
-* Keep the DDL in a `.sql` file inside the package, read and run by
-  `footy db init`.
+If `FOOTY_DB_URL` is not set, it uses `postgresql+psycopg://`, an empty URL that libpq fills in from the standard PostgreSQL environment variables:
 
-**DDL** (Data Definition Language, Session 4) is the part of SQL that
-defines a database's *structure*: `CREATE TABLE`, `ALTER TABLE`,
-`DROP TABLE`, `CREATE INDEX`, `CREATE VIEW`, and the constraints inside
-them. The rest, `SELECT`, `INSERT`, `UPDATE` and `DELETE`, works on the
-*data* in that structure. Your `schema.sql` is DDL only: running it gives
-you empty tables, ready to load.
-
-
-### Designing the Schema
-
-You've designed DataFrames, not databases, so take this step slowly: it's
-the one that's expensive to get wrong later. A reminder of Session 4's
-principles:
-
-* **One table per concept.** Each kind of thing the domain talks about
-  gets its own table, and each row is exactly one of those things.
-* **Store each fact once.** If a value would repeat across many rows (a
-  team's name, in every one of its matches), it's a concept of its own:
-  give it a table, and refer to it by key. Renaming a team then changes
-  one row, not hundreds.
-* **Every table has a primary key.** A surrogate one (an
-  `integer GENERATED ALWAYS AS IDENTITY` column) or a natural one (a value
-  that identifies the row and never changes). With a surrogate key, add a
-  `UNIQUE` constraint on whatever identifies the row in the real world.
-* **Every "belongs to" is a foreign key.** If a row refers to a row in
-  another table, a `FOREIGN KEY` makes sure that row exists.
-* **Types say what's allowed.** `date` for dates, `integer` (or
-  `smallint`) for goals, `text` for names: not everything as `text`.
-* **Every rule is a constraint.** `NOT NULL` for what must be there,
-  `UNIQUE` for what can't repeat, `CHECK` for what must hold within a row,
-  `FOREIGN KEY` for what must exist elsewhere. Name them
-  (`CONSTRAINT some_name CHECK (...)`): you'll map those names to error
-  messages in `footy record`.
-
-Your schema needs, at least, these four entities: **league**, **season**,
-**team** and **match**. Their columns, keys, types and constraints are up
-to you. Questions to answer on paper before writing any DDL:
-
-* What identifies a league? And a season: is `2023-24` (or `fixture`)
-  unique on its own, or only within a league?
-* Does a team belong to a league, or only to the matches it plays?
-* What identifies a match in the real world? (One of the rules above
-  answers this.)
-* Which CSV columns do you need to store, and which can be computed from
-  others? (`FTR` and `HTR`, say.)
-* When `footy load` re-loads a season, which rows does it delete or
-  replace, and in what order, given the foreign keys?
-
-Self-check, once your ER diagram is drawn:
-
-* Every rule under **Schema** maps to a named constraint, and you can say
-  which.
-* No team name is stored more than once, anywhere.
-* Every table has a primary key; every reference to another table is a
-  foreign key.
-* You can write, on paper, a query for one team's matches in one season.
-
-Then send your mentor a photo of the diagram, and carry on: don't wait for
-an answer. The next check-in confirms the design, or asks for changes
-while they're still cheap.
-
-
-### Loading
-
-```
-footy load --league {league} --season {season}
+```bash
+export PGHOST=
+export PGPORT=
+export PGUSER=
+export PGPASSWORD=
+export PGDATABASE=
 ```
 
-* Reads `data/{league}-{season}.csv` (same resolution and error rules as
-  `footy-table`) and loads it, in a single transaction: if any row fails,
-  nothing is loaded.
-* Idempotent: loading a season that's already there replaces it (or
-  skips it: your call, documented), but never duplicates matches.
-* Prints a one-line summary:
+See the [PostgreSQL documentation on environment variables](https://www.postgresql.org/docs/current/libpq-envars.html) for the full list. If the database cannot be reached, the CLI exits with a clear error message instead of a traceback.
 
-  ```
-  $ footy load --league p --season fixture
-  Loaded p/fixture: 6 matches, 4 teams.
-  ```
+## Getting the Data
 
+The repository already includes CSV files for the Premier League (`E0`), La Liga (`SP1`) and the Primeira Liga (`P1`) for the 2022/23, 2023/24 and 2024/25 seasons, so you can skip this section and go straight to the Quick Start.
 
-### League Table
+To work with another league or season, download the CSV yourself from [football-data.co.uk](https://www.football-data.co.uk/data.php):
 
-```
-footy table --league {league} --season {season} [--as-of {YYYY-MM-DD}]
-```
+1. Open the [data page](https://www.football-data.co.uk/data.php) and choose the country.
+2. On the country page, download the CSV for the season you want.
+3. Save it in the `data/` directory as `{league}-{season}.csv`, where:
+   - `{league}` is the value of the `Div` column in the file (for example `SP1`, `P1`, `E0`);
+   - `{season}` is the two-digit start and end year, so 2023/24 is `2324`.
 
-* Same output and sort order as `footy-table` (points, then goal
-  difference, then goals for), plus a `Pos` column computed in SQL with a
-  window function.
-* The whole table is computed by **one SQL query** (or a view plus one
-  query), run with parameters. Python only formats the result.
+   For example, the 2023/24 La Liga file is saved as `data/SP1-2324.csv`.
+4. Load it with `uv run footy load --league SP1 --season 2324`.
 
+The loader only needs these columns: `Date`, `HomeTeam`, `AwayTeam`, `FTHG`, `FTAG`, `HTHG` and `HTAG`. Extra columns (shots, cards, odds and so on) are ignored. Dates in `dd/mm/yy` and `dd/mm/yyyy` format are both accepted.
 
-### Recording a Result
+Please download files by hand through the browser, one season at a time. The site asks that its data not be fetched with automated scrapers. See the usage note in the [Data](#data) section.
 
-```
-footy record --league {league} --season {season} --date {YYYY-MM-DD} \
-             --home {team} --away {team} --score {H:A} [--half-time {H:A}]
+## Quick Start
+
+```bash
+uv run footy db init
+uv run footy load --league SP1 --season 2324
+uv run footy table --league SP1 --season 2324
 ```
 
-* Scores are home and away goals separated by a colon (`--score 2:1`).
-  `str.partition(':')` is all the parsing you need.
-* Adds one match, in a transaction. Unknown teams, a duplicate match, or
-  a score the schema rejects end with a clear, specific message that
-  names the problem (map the database's constraint errors to your own
-  messages: see Guidance).
+## CLI Commands
 
+### `footy db init`
 
-### Home Advantage
+Creates the database schema. Does nothing if the schema already exists.
 
-```
-footy home-advantage --league {league} --season {season}
+```bash
+uv run footy db init
 ```
 
-* Same output as `footy-table`'s, computed in SQL.
+| Option | Required | Description |
+|---|---|---|
+| `--drop` | No | Drops the existing schema before creating it. Asks for confirmation first, since all data is lost. |
 
+### `footy load`
 
-### Explain
+Loads one league season from a CSV file into the database.
 
+```bash
+uv run footy load --league <league> --season <season>
 ```
-footy explain table --league {league} --season {season}
+
+| Option | Required | Description |
+|---|---|---|
+| `--league` | Yes | League code, e.g. `SP1`. |
+| `--season` | Yes | Season code, e.g. `2324` for 2023/24. |
+
+The CSV is read from `data/{league}-{season}.csv`. The loader:
+
+1. Reads the file with pandas (dates are parsed as `dd/mm/yyyy`).
+2. Inserts the league, season and teams if they do not exist yet.
+3. Deletes any matches already stored for that season.
+4. Inserts the season's matches.
+
+Everything happens in one transaction, so a failure part-way through leaves the database untouched, and re-loading a season replaces it rather than duplicating it. The command reports how many matches and teams were loaded.
+
+The special league name `league` reads from the `fixtures/` directory instead, for example `--league league --season p` loads `fixtures/league-p.csv`.
+
+### `footy table`
+
+Displays the league standings for a season.
+
+```bash
+uv run footy table --league SP1 --season 2324
+uv run footy table --league SP1 --season 2324 --as-of 2023-12-31
 ```
 
-* Prints the PostgreSQL plan (`EXPLAIN ANALYZE`) of the `table` query.
-  Use it to justify the indexes in your schema.
+| Option | Required | Description |
+|---|---|---|
+| `--league` | Yes | League code. |
+| `--season` | Yes | Season code. |
+| `--as-of` | No | Only count matches up to and including this date (`YYYY-MM-DD`). |
 
+Teams are ranked by points (3 for a win, 1 for a draw), then goal difference, then goals scored. Teams that are still level share the same position.
 
-## Guidance
+Example, using the hand-verified fixture `fixtures/league-p.csv`:
 
-* Initialize with `uv init --app --package footy-sql` (the command is still
-  `footy`), and add every dependency up front:
+```bash
+uv run footy load --league league --season p
+uv run footy table --league league --season p
+```
 
-  ```
-  uv add click sqlalchemy "psycopg[binary]" pandas pyarrow duckdb
-  uv add --dev pytest
-  ```
+```text
+ Pos     Team  P  W  D  L  GF  GA  GD  Pts
+   1   Comets  3  3  0  0   6   2   4    9
+   2  Badgers  3  1  1  1   4   3   1    4
+   3  Anchors  3  0  2  1   2   4  -2    2
+   4 Drifters  3  0  1  2   2   5  -3    1
+```
 
-  `pandas` is only for pretty-printing and, in the stretch goals, Parquet
-  export (with `pyarrow`): every computation is SQL. `duckdb` is for the
-  stretch goals, too.
-* Suggested module layout:
-  * `__init__.py` — CLI entry point; calls into other modules, nothing else.
-  * `db.py` — the engine from `FOOTY_DB_URL`, a small `query` helper, and
-    `init_schema`.
-  * `schema.sql` — the DDL.
-  * `loading.py` — CSV parsing (dates, scores) and the load transaction.
-  * `standings.py`, `stats.py` — the SQL for the table and home advantage,
-    and functions that run it.
-  * `record.py` — recording one result, with error mapping.
-* **Develop SQL by hand first**, then move it into Python. Use `psql` or
-  DBeaver, whichever suits the moment: `psql` has `\dt`, `\d match`,
-  `\i schema.sql` and `\timing`; DBeaver has the ER diagram, result grids
-  and comfortable editing. Run your DDL, try the inserts that must fail,
-  build the table query step by step: Python only runs SQL you've already
-  seen working.
-* The `query` helper is Session 6's B.3 without pandas: it returns rows
-  that you can index by column name.
+### `footy home-advantage`
 
-  ```python
-  import sqlalchemy as sa
+Shows the percentage of home wins, draws and away wins in a league season.
 
-  def query(engine, sql, **params):
-      """Run `sql`, with its `:name` parameters, and return the rows."""
-      with engine.connect() as conn:
-          return conn.execute(sa.text(sql), params).mappings().all()
+```bash
+uv run footy home-advantage --league SP1 --season 2324
+```
 
-  rows = query(engine, 'SELECT name FROM team WHERE name LIKE :prefix', prefix='A%')
-  rows[0]['name']
-  ```
+```text
+Home win: 43.9%  Draw: 28.2%  Away win: 27.9%
+```
 
-* Every value that reaches SQL goes through a parameter. Grep your code
-  for `f"SELECT` before each PR.
-* **Transactions from Python.** `engine.begin()` opens a connection and a
-  transaction. Leaving the `with` block normally commits; an exception
-  inside it (from SQL or from your own code) rolls *everything* back, and
-  carries on. An example, nothing to do with football: a bank transfer,
-  where a `transfer` table logs every transfer, with foreign keys to
-  `account`.
+| Option | Required | Description |
+|---|---|---|
+| `--league` | Yes | League code. |
+| `--season` | Yes | Numeric season code, e.g. `2324`. |
 
-  ```python
-  import sqlalchemy as sa
+### `footy record`
 
-  def transfer(engine, src, dst, amount):
-      params = {'src': src, 'dst': dst, 'amount': amount}
-      with engine.begin() as conn:  # BEGIN
-          conn.execute(sa.text(
-              'UPDATE account SET balance = balance - :amount WHERE id = :src'
-          ), params)
-          conn.execute(sa.text(
-              'UPDATE account SET balance = balance + :amount WHERE id = :dst'
-          ), params)
-          conn.execute(sa.text(
-              'INSERT INTO transfer (src, dst, amount) VALUES (:src, :dst, :amount)'
-          ), params)
-      # COMMIT, if we got here.
-  ```
+Records the result of a single match, the way a league secretary would on match day.
 
-  If `dst` doesn't exist, the second `UPDATE` changes no rows, but the
-  `INSERT` breaks the foreign key on `transfer.dst` and raises: the
-  whole block rolls back, and the money taken from `src` is back where it
-  was. Two more things you'll need:
-  * `conn.execute(statement, list_of_dicts)` runs the statement once per
-    dict, in the same transaction: handy for loading a season's matches.
-  * Call your loading and recording functions from inside one
-    `engine.begin()` block, not one per statement: that's what makes the
-    whole load all or nothing.
-* **Turning constraint errors into messages.** A broken constraint raises
-  `sqlalchemy.exc.IntegrityError`; its `.orig.diag.constraint_name` is the
-  name you gave the constraint in your DDL. Map names to messages:
+```bash
+uv run footy record \
+  --league SP1 --season 2324 \
+  --date 2024-06-01 \
+  --home "Barcelona" --away "Sevilla" \
+  --score 2:1 --half-time 1:0
+```
 
-  ```python
-  import click
-  from sqlalchemy.exc import IntegrityError
+| Option | Required | Description |
+|---|---|---|
+| `--league` | Yes | League code. |
+| `--season` | Yes | Numeric season code, e.g. `2324`. The season must already be loaded. |
+| `--date` | Yes | Match date (`YYYY-MM-DD`). |
+| `--home` | Yes | Home team name. Must already exist in the database. |
+| `--away` | Yes | Away team name. Must already exist in the database. |
+| `--score` | Yes | Full-time score as `H:A`, e.g. `2:1`. |
+| `--half-time` | Yes | Half-time score as `H:A`, e.g. `1:0`. |
 
-  MESSAGES = {
-      'balance_not_negative': 'Not enough money in the source account.',
-      'transfer_dst_fkey': 'The destination account does not exist.',
-  }
+Invalid input is rejected, either by validation in Python (malformed or negative scores, unknown season or team) or by the database constraints (a half-time score above the full-time score, or a team with two home matches on the same day).
 
-  try:
-      transfer(engine, src=1, dst=99, amount=50)
-  except IntegrityError as e:
-      name = e.orig.diag.constraint_name
-      raise click.ClickException(MESSAGES.get(name, str(e.orig)))
-  ```
+## Data
 
-* **Testing against PostgreSQL.** Tests need a real database:
-  * Locally: `ff.footy-sql-test` on the VM, in a `FOOTY_TEST_DB_URL`
-    environment variable. The same `PG*` variables, another database:
-    `postgresql+psycopg:///ff.footy-sql-test` (three slashes: no host,
-    so libpq takes it from `PGHOST`, then the database name, which wins
-    over `PGDATABASE`). Never point tests at `ff.footy-sql`: if
-    `FOOTY_TEST_DB_URL` isn't set, the tests should stop, not fall back
-    to the default.
-  * A `pytest` fixture that drops and re-creates the schema at the start of
-    each test session, and empties every table before each test
-    (`TRUNCATE ... RESTART IDENTITY CASCADE`), so tests never see each
-    other's data.
-  * In GitHub Actions: a throwaway PostgreSQL in a `services:` container,
-    with the same tests. The relevant part of the workflow:
+The `data/` directory contains season CSVs from [football-data.co.uk](https://www.football-data.co.uk/data.php) for three seasons (2022/23, 2023/24 and 2024/25):
 
-    ```yaml
-    jobs:
-      test:
-        runs-on: ubuntu-latest
-        services:
-          postgres:
-            image: postgres:17
-            env:
-              POSTGRES_USER: footy
-              POSTGRES_PASSWORD: footy
-              POSTGRES_DB: footy_test
-            ports: ['5432:5432']
-            options: >-
-              --health-cmd pg_isready --health-interval 5s
-              --health-timeout 5s --health-retries 10
-        env:
-          FOOTY_TEST_DB_URL: postgresql+psycopg://footy:footy@localhost:5432/footy_test
-        steps:
-          # checkout, set up uv, uv run pytest
-    ```
+| File prefix | League |
+|---|---|
+| `E0` | English Premier League |
+| `SP1` | Spanish La Liga |
+| `P1` | Portuguese Primeira Liga |
 
-### Possible course
+Only the date, teams, full-time goals and half-time goals are loaded into the database. See `data/notes.txt` for the meaning of every column in the source files.
 
-1. Schema on paper (through the self-check), then `schema.sql`, run and
-   tried by hand, then `footy db init`, with a test that every rule under
-   **Schema** is enforced (each as an expected `IntegrityError`).
-2. Loading the fixture, then real seasons.
-3. The table query: first by hand, then in `standings.py`, then the CLI.
-4. `record`, with its error messages; `home-advantage`.
-5. `explain`, indexes, and polish.
+The `fixtures/` directory holds small hand-verified leagues used to check the standings logic. Load one with `footy load --league league --season p`, then view it with `footy table --league league --season p`.
 
+> **Note:** football-data.co.uk states that its data is free but intended for private individuals only, and not for commercial or data-training products using automated bots, scrapers or AI. This project is personal, non-commercial learning material. If you fork it, do not redistribute the data files.
 
-## Suggested Pace
+## Database Schema
 
-One working week, at 4-6h a day. Every row is one or more branches, PRs
-with green GitHub Actions, and merges. Check-ins happen about twice a week,
-on days that vary: whenever one comes, show where you are, and never wait
-for one to carry on.
+```mermaid
+erDiagram
+    league ||--o{ season : has
+    season ||--o{ match : contains
+    team ||--o{ match : "plays home"
+    team ||--o{ match : "plays away"
 
-| Day | Focus | End of day |
-|-----|-------|------------|
-| 1 | **Schema.** ER diagram on paper, through **Designing the Schema**'s questions and self-check; photo sent to your mentor. Then `schema.sql`, run by hand, with the inserts that must fail. Then `footy db init` (idempotent, `--drop` with confirmation), the `pytest` fixture against `FOOTY_TEST_DB_URL`, and the GitHub Actions PostgreSQL service. One test per rule in **Schema**. | CI green, running against a real PostgreSQL; every rule proven by a failing insert. |
-| 2 | **Loading.** Parse the CSV (dates in two formats, scores as integers), load it in one transaction, idempotently. Tests: the fixture loads 6 matches and 4 teams; loading twice changes nothing; a malformed row loads nothing. Then load the real `P1` and `SP1` seasons. | `footy load` works on fixtures and real data. |
-| 3 | **The table, in SQL.** Write the query by hand first: one row per team per match (a `UNION ALL` of home and away), then aggregate, then `RANK()` for `Pos`. Move it into `standings.py`, with `--as-of` as a parameter. Test against Acceptance. | `footy table` prints the Acceptance standings, for the full season and `--as-of`. |
-| 4 | **Record and home advantage.** `footy record` with clear errors for each constraint, tested. `footy home-advantage` in SQL. Compare every real-season table with your pandas `footy-table`'s output. | Both commands tested; SQL and pandas tables match on real data. |
-| 5 | **Explain, indexes, slack.** `footy explain table`, then indexes justified by its plans (before/after in your PR description). README: setup (the `PG*` variables, `FOOTY_DB_URL`), the schema diagram. Catch up; stretch goals only after that. | Ready for the final review at the next check-in: walk through the schema, one plan, and one test. |
+    league {
+        int league_id PK
+        text name UK
+    }
+    season {
+        int season_id PK
+        int league_id FK
+        text name
+    }
+    team {
+        int team_id PK
+        text name UK
+    }
+    match {
+        int match_id PK
+        int season_id FK
+        date match_date
+        int home_team_id FK
+        int away_team_id FK
+        int FTHG
+        int FTAG
+        int HTHG
+        int HTAG
+    }
+```
 
+Constraints on `match` that keep the data valid:
 
-## Acceptance
+- Home and away teams must be different.
+- Goals cannot be negative.
+- Half-time goals cannot exceed full-time goals.
+- A team cannot play two home matches, or two away matches, on the same date in the same season.
+- Season, home team and away team must reference existing rows.
 
-**league-p.csv** (in `fixtures/`), loaded as league `p`, season `fixture`:
+The schema is defined in `src/footy_sql/sql/schema-init.sql`.
 
-* `footy load` reports 6 matches and 4 teams.
-* Full-season table (Pos, Team, P, W, D, L, GF, GA, GD, Pts):
-  * 1, Comets — 3, 3, 0, 0, 6, 2, +4, **9**
-  * 2, Badgers — 3, 1, 1, 1, 4, 3, +1, **4**
-  * 3, Anchors — 3, 0, 2, 1, 2, 4, −2, **2**
-  * 4, Drifters — 3, 0, 1, 2, 2, 5, −3, **1**
-* `--as-of 2023-08-22` (first four matches):
-  * 1, Comets — 2, 2, 0, 0, 4, 1, +3, **6**
-  * 2, Badgers — 2, 1, 1, 0, 3, 1, +2, **4**
-  * 3, Anchors — 2, 0, 1, 1, 1, 3, −2, **1**
-  * 4, Drifters — 2, 0, 0, 2, 1, 4, −3, **0**
-* Home advantage: 2 home wins, 2 draws, 2 away wins (33.3% each).
+## Testing
 
-**league-y.csv**, as league `y`, season `fixture`: 3 matches, 14 goals.
+The tests run against a real PostgreSQL database. Use a dedicated test database, because its tables are dropped and recreated during the test run.
 
-**Database behaviour**, each covered by a test:
+```bash
+export FOOTY_TEST_DB_URL="postgresql+psycopg://user:password@localhost:5433/footy-sql-test"
+uv run pytest
+```
 
-* Loading `league-p.csv` twice leaves exactly 6 matches.
-* A CSV with one malformed row (say, `FTHG` = `x`) loads nothing at all.
-* `footy record ... --home Anchors --away Anchors ...` is rejected with a
-  message about a team playing itself.
-* `footy record ... --score -1:0` is rejected (by the database, not only
-  by your Python code: test the constraint directly, too).
-* Recording a match that already exists is rejected with a clear message.
-* Recording a valid new match for league `p` changes the table: e.g.
-  `--date 2023-09-12 --home Drifters --away Comets --score 3:0` gives
-  Drifters 4 points, and Comets a goal difference of +1.
+The tests check that the schema rejects invalid data: duplicate team names, a team playing itself, negative goals, duplicate matches on the same day, half-time goals above full-time goals, and matches with unknown teams.
 
-**Real data:** every `P1` and `SP1` season's final table matches your pandas
-`footy-table` output, row for row.
+As a safety measure, the test suite refuses to run if `FOOTY_TEST_DB_URL` is not set, or if it appears to point at the development database.
 
+GitHub Actions runs the tests on every push to `main` and on every pull request, using a PostgreSQL 17 service container (see `.github/workflows/test.yml`).
 
-## Stretch Goals
+## Project Structure
 
-* `footy history --team {team}`: every match of a team in a season, with a
-  running points total (a window function).
-* A materialized view for the table, refreshed by `load` and `record`.
-  Measure whether it's worth it.
-* `footy export --league --season` writing the season to Parquet; query it
-  with DuckDB and compare with PostgreSQL (Session 6's head to head, on
-  your own data). Two ways to write the file, pick one:
-  * pandas: `pd.read_sql_query(sa.text(sql), conn, params=...)`, then
-    `.to_parquet(path)` (which uses `pyarrow`).
-  * DuckDB, attached to PostgreSQL: `INSTALL postgres; LOAD postgres;`,
-    then `ATTACH '<libpq connection string>' AS pg (TYPE postgres)`, then
-    `COPY (SELECT ... FROM pg.public.match ...) TO 'season.parquet'`.
+```text
+footy-sql/
+├── .github/workflows/
+│   └── test.yml
+├── src/
+│   └── footy_sql/
+│       ├── sql/
+│       │   ├── schema-init.sql
+│       │   └── schema-drop.sql
+│       ├── __init__.py
+│       ├── db.py
+│       ├── loading.py
+│       ├── recording.py
+│       ├── standings.py
+│       └── stats.py
+├── tests/
+├── project/
+│   └── README.md
+├── data/
+├── fixtures/
+├── pyproject.toml
+└── README.md
+```
 
+- `__init__.py` – The `footy` command-line interface (Click).
+- `db.py` – Database connection and schema creation/removal.
+- `loading.py` – Reads season CSVs and loads them into the database.
+- `recording.py` – Validates and records a single match result.
+- `standings.py` – The league table SQL query and its Python wrapper.
+- `stats.py` – Home-advantage statistics.
+- `sql/` – Schema definition and drop scripts.
+- `project/README.md` – The original project brief this work is based on.
+- `tests/` – Schema constraint tests and test database fixtures.
+- `data/` – Season CSVs from football-data.co.uk.
+- `fixtures/` – Small hand-verified leagues.
 
-## Parting Principles
+## Tech Stack
 
-* Same Git and GitHub workflow as always: a branch per "thing", small
-  commits, a PR, green Actions, merge, clean up.
-* The database is part of your code: its schema lives in the repository,
-  is created by your tool, and is tested like everything else.
-* If a rule matters, enforce it in the database. Python checks give nicer
-  messages; constraints give guarantees.
+Python 3.14, PostgreSQL, SQLAlchemy, psycopg 3, pandas, Click, pytest, uv and GitHub Actions.
+
+---
+Created by Francisco Figueiredo, 2026
