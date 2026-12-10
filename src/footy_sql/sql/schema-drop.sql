@@ -1,5 +1,4 @@
-DROP TABLE match;
-DROP TABLE team;
-DROP TABLE season;
-DROP TABLE league;
-    
+DROP TABLE IF EXISTS match;
+DROP TABLE IF EXISTS team ;
+DROP TABLE IF EXISTS season;
+DROP TABLE IF EXISTS league;
