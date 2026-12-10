@@ -257,9 +257,5 @@ footy-sql/
 - `data/` – Season CSVs from football-data.co.uk.
 - `fixtures/` – Small hand-verified leagues.
 
-## Tech Stack
-
-Python 3.14, PostgreSQL, SQLAlchemy, psycopg 3, pandas, Click, pytest, uv and GitHub Actions.
-
 ---
 Created by Francisco Figueiredo, 2026
